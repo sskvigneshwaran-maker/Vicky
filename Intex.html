@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Real-Time Data Entry Log</title>
+<!-- Load Tailwind CSS -->
+<script src="https://cdn.tailwindcss.com"></script>
+<!-- Use Inter font -->
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap');
+body {
+font-family: 'Inter', sans-serif;
+background-color: #f7f7f7;
+}
+.container-card {
+box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);
+transition: transform 0.3s ease;
+}
+.container-card:hover {
+transform: translateY(-2px);
+}
+/* Custom scrollbar for entries list */
+#entries-list {
+max-height: 50vh;
+overflow-y: auto;
+scrollbar-width: thin;
+scrollbar-color: #6366f1 #f1f5f9;
+}
+#entries-list::-webkit-scrollbar {
+width: 8px;
+}
+#entries-list::-webkit-scrollbar-track {
+background: #f1f5f9;
+border-radius: 10px;
+}
+#entries-list::-webkit-scrollbar-thumb {
+background-color: #6366f1;
+border-radius: 10px;
+border: 2px solid #f1f5f9;
+}
+</style>
+</head>
+<body class="p-4 md:p-8 min-h-screen flex items-start justify-center">
+
+<div class="w-full max-w-4xl">
+<header class="text-center mb-8">
+<h1 class="text-4xl font-extrabold text-indigo-700">Data Entry Log</h1>
+<p class="text-gray-500 mt-2">Log and track your data in real-time using Firestore.</p>
+<p id="user-info" class="text-sm mt-2 p-2 bg-indigo-100 text-indigo-800 rounded-lg shadow-inner"></p>
+</header>
+
+<!-- Main Grid Layout -->
+<div class="grid grid-cols-1 lg:grid-cols-2 gap-8">
+
+<!-- Data Entry Form -->
+<div class="container-card bg-white p-6 md:p-8 rounded-xl border border-gray-100">
+<h2 class="text-2xl font-semibold text-gray-700 mb-6">New Entry</h2>
+<form id="data-entry-form" class="space-y-4">
+<div>
+<label for="name" class="block text-sm font-medium text-gray-700">Entry Name (e.g., Expense/Metric)</label>
+<input type="text" id="name" required class="mt-1 block w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500 transition duration-150">
+</div>
+<div>
+<label for="value" class="block text-sm font-medium text-gray-700">Value (Numeric)</label>
+<input type="number" id="value" step="0.01" required class="mt-1 block w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500 transition duration-150">
+</div>
+<div>
+<label for="note" class="block text-sm font-medium text-gray-700">Note (Optional)</label>
+<textarea id="note" rows="3" class="mt-1 block w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500 transition duration-150"></textarea>
+</div>
+
+<button type="submit" id="save-button" class="w-full flex justify-center py-3 px-4 border border-transparent rounded-lg shadow-md text-white bg-indigo-600 hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 font-medium transition duration-150 ease-in-out">
+Add Entry
+</button>
+<p id="form-message" class="text-sm text-red-500 mt-2 text-center hidden"></p>
+</form>
+</div>
+
+<!-- Real-Time Entries List -->
+<div class="container-card bg-white p-6 md:p-8 rounded-xl border border-gray-100">
+<h2 class="text-2xl font-semibold text-gray-700 mb-6">Recent Entries</h2>
+<div id="entries-list" class="space-y-3">
+<p class="text-gray-500 text-center p-4" id="loading-message">Loading data...</p>
+</div>
+</div>
+</div>
+</div>
+
+<!-- Firebase Imports and Setup -->
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+import { getFirestore, doc, addDoc, deleteDoc, onSnapshot, collection, query, serverTimestamp, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+// Set Firebase logging level for debugging
+setLogLevel('debug');
+
+// Global variables provided by the environment
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+let firebaseConfig = {};
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+let isLocalMode = false;
+
+try {
+// Attempt to parse the config provided by the environment
+firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+} catch (e) {
+console.warn("Could not parse __firebase_config. Assuming running locally.");
+}
+
+// --- FIX: Fallback for local testing (running via file:// protocol) ---
+if (Object.keys(firebaseConfig).length === 0 || !firebaseConfig.projectId) {
+console.warn("Firebase config missing or invalid. Using DUMMY config for local testing (data saving will not work).");
+firebaseConfig = {
+apiKey: "DUMMY_API_KEY",
+authDomain: "dummy-domain.firebaseapp.com",
+projectId: "dummy-project-id", // Provides the required projectId to prevent crash
+storageBucket: "dummy-project-id.appspot.com",
+messagingSenderId: "1234567890",
+appId: "1:1234567890:web:abcdefg",
+};
+isLocalMode = true;
+}
+// ---------------------------------------------------------------------
+
+let db, auth, userId = null;
+let isAuthReady = false;
+
+// DOM elements
+const form = document.getElementById('data-entry-form');
+const saveButton = document.getElementById('save-button');
+const entriesList = document.getElementById('entries-list');
+const loadingMessage = document.getElementById('loading-message');
+const userInfoDisplay = document.getElementById('user-info');
+const formMessage = document.getElementById('form-message');
+
+// --- Utility Functions ---
+
+// Function to safely parse a value as a float
+const parseValue = (value) => {
+const parsed = parseFloat(value);
+return isNaN(parsed) ? 0 : parsed;
+}
+
+// --- Firebase Initialization and Authentication ---
+
+const initializeFirebase = async () => {
+try {
+const app = initializeApp(firebaseConfig);
+db = getFirestore(app);
+auth = getAuth(app);
+
+if (isLocalMode) {
+userInfoDisplay.textContent = 'LOCAL MODE: Cannot save data (no cloud connection).';
+userInfoDisplay.classList.remove('bg-indigo-100', 'text-indigo-800');
+userInfoDisplay.classList.add('bg-red-100', 'text-red-800');
+// Skip authentication and data listeners in local mode
+isAuthReady = true;
+loadingMessage.classList.add('hidden');
+entriesList.innerHTML = '<p class="text-gray-500 text-center p-4 border border-dashed border-red-300 rounded-lg">App initialized in local mode. Data operations disabled.</p>';
+return;
+}
+
+// Sign in using the provided custom token or anonymously
+if (initialAuthToken) {
+await signInWithCustomToken(auth, initialAuthToken);
+} else {
+await signInAnonymously(auth);
+}
+
+// Listen for authentication state changes
+onAuthStateChanged(auth, (user) => {
+if (user) {
+userId = user.uid;
+userInfoDisplay.textContent = `Current User ID (Private Data Path Identifier): ${userId}`;
+isAuthReady = true;
+console.log('Authentication successful. User ID:', userId);
+// Start listening to data once auth is ready
+setupRealtimeListener();
+} else {
+userId = null;
+userInfoDisplay.textContent = 'Authentication pending or failed.';
+isAuthReady = true; // Still set to true to handle potential anonymous state
+entriesList.innerHTML = '<p class="text-red-500 text-center p-4">Could not authenticate. Data features disabled.</p>';
+console.error('Authentication failed. User is not logged in.');
+}
+});
+
+} catch (error) {
+console.error("Firebase initialization or authentication error:", error);
+userInfoDisplay.textContent = `Initialization Error: ${error.message.split('(')[0]}`;
+userInfoDisplay.classList.remove('bg-indigo-100', 'text-indigo-800');
+userInfoDisplay.classList.add('bg-red-100', 'text-red-800');
+entriesList.innerHTML = '<p class="text-red-500 text-center p-4">Failed to initialize application.</p>';
+}
+};
+
+// --- Firestore Operations ---
+
+// Get the collection reference path for private user data
+const getCollectionRef = () => {
+if (!db || !userId) return null;
+// Path: /artifacts/{appId}/users/{userId}/entries
+return collection(db, 'artifacts', appId, 'users', userId, 'entries');
+}
+
+// Add New Entry
+const addEntry = async (entryData) => {
+if (isLocalMode) {
+formMessage.textContent = 'Error: Data saving is disabled in local mode.';
+formMessage.classList.remove('text-green-500', 'hidden');
+formMessage.classList.add('text-red-500', 'block');
+return;
+}
+
+const colRef = getCollectionRef();
+if (!colRef) return;
+
+try {
+saveButton.textContent = 'Saving...';
+saveButton.disabled = true;
+
+await addDoc(colRef, {
+name: entryData.name,
+value: entryData.value,
+note: entryData.note,
+timestamp: serverTimestamp() // Use server timestamp for reliable sorting
+});
+
+console.log('Entry successfully added.');
+// Clear the form fields after successful save
+form.reset();
+formMessage.textContent = 'Entry saved successfully!';
+formMessage.classList.remove('text-red-500', 'hidden');
+formMessage.classList.add('text-green-500', 'block');
+setTimeout(() => {
+formMessage.classList.add('hidden');
+}, 3000);
+
+} catch (error) {
+console.error("Error adding entry:", error);
+formMessage.textContent = 'Error saving data. Check console.';
+formMessage.classList.remove('text-green-500', 'hidden');
+formMessage.classList.add('text-red-500', 'block');
+} finally {
+saveButton.textContent = 'Add Entry';
+saveButton.disabled = false;
+}
+}
+
+// Delete Entry
+const deleteEntry = async (entryId) => {
+if (isLocalMode) {
+// In local mode, just hide the entry to simulate deletion
+const entryElement = document.querySelector(`[data-id="${entryId}"]`);
+if(entryElement) {
+entryElement.style.display = 'none';
+}
+console.warn('Simulated deletion in local mode.');
+return;
+}
+
+if (!db || !userId) return;
+const docRef = doc(db, 'artifacts', appId, 'users', userId, 'entries', entryId);
+
+// Using a custom modal/confirmation style since alert() is forbidden
+const confirmDelete = true; // In a real app, this would be a custom modal interaction
+
+if (confirmDelete) {
+try {
+// Visually disable the delete button while processing
+const deleteBtn = document.querySelector(`[data-entry-id="${entryId}"]`);
+if (deleteBtn) {
+deleteBtn.disabled = true;
+deleteBtn.innerHTML = '<svg class="animate-spin h-5 w-5 text-red-500" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>';
+}
+await deleteDoc(docRef);
+console.log('Entry successfully deleted:', entryId);
+} catch (error) {
+console.error("Error deleting document:", error);
+// Re-enable button on error
+const deleteBtn = document.querySelector(`[data-entry-id="${entryId}"]`);
+if (deleteBtn) {
+deleteBtn.disabled = false;
+deleteBtn.innerHTML = '<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path></svg>';
+}
+}
+}
+}
+
+// Real-Time Listener
+const setupRealtimeListener = () => {
+const colRef = getCollectionRef();
+if (!colRef) return;
+
+// Define the query: get all entries, ordered by timestamp descending
+const q = query(colRef);
+
+// Setup the real-time listener
+onSnapshot(q, (snapshot) => {
+loadingMessage.classList.add('hidden');
+let entriesHtml = '';
+
+// Get documents and sort them in-memory by timestamp descending
+const entries = [];
+snapshot.forEach(doc => {
+const data = doc.data();
+entries.push({ id: doc.id, ...data });
+});
+
+// Sort by timestamp (newest first). Firestore timestamps convert well to milliseconds.
+entries.sort((a, b) => (b.timestamp?.toMillis() || 0) - (a.timestamp?.toMillis() || 0));
+
+
+if (entries.length === 0) {
+entriesHtml = '<p class="text-gray-500 text-center p-4 border border-dashed border-gray-300 rounded-lg">No entries logged yet. Start adding data!</p>';
+} else {
+entries.forEach(entry => {
+// Format the timestamp (Date and Time)
+const dateString = entry.timestamp ? new Date(entry.timestamp.toMillis()).toLocaleString() : 'N/A';
+const noteSnippet = entry.note ? entry.note.substring(0, 50) + (entry.note.length > 50 ? '...' : '') : 'No additional note.';
+
+entriesHtml += `
+<div class="p-4 bg-gray-50 rounded-lg border border-gray-200 flex flex-wrap justify-between items-center transition duration-150 hover:bg-gray-100" data-id="${entry.id}">
+<!-- Left: Name & Note (Takes priority space) -->
+<div class="flex-1 min-w-0 pr-4 mb-2 sm:mb-0">
+<p class="font-semibold text-lg text-indigo-700 truncate">${entry.name}</p>
+<p class="text-sm text-gray-500 italic truncate">${noteSnippet}</p>
+</div>
+
+<!-- Center: Value & Date Column -->
+<div class="flex flex-col items-end min-w-[150px] space-y-1">
+<!-- Value -->
+<div class="text-right">
+<p class="text-xs font-medium text-gray-500 uppercase">Value</p>
+<p class="text-xl font-bold text-gray-800">${parseValue(entry.value).toLocaleString()}</p>
+</div>
+<!-- Date -->
+<div class="text-right">
+<p class="text-xs font-medium text-gray-500 uppercase">Logged</p>
+<p class="text-xs text-gray-600">${dateString}</p>
+</div>
+</div>
+
+<!-- Right: Delete Button -->
+<button
+class="ml-4 p-2 text-red-500 hover:text-red-700 bg-red-100 rounded-full transition duration-150"
+onclick="deleteEntryHandler('${entry.id}')"
+data-entry-id="${entry.id}"
+title="Delete Entry"
+>
+<!-- Delete Icon (Trash) -->
+<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path></svg>
+</button>
+</div>
+`;
+});
+}
+entriesList.innerHTML = entriesHtml;
+}, (error) => {
+console.error("Firestore real-time listener error:", error);
+loadingMessage.classList.remove('hidden');
+loadingMessage.textContent = 'Error loading entries. Check console.';
+loadingMessage.classList.add('text-red-500');
+});
+}
+
+// --- Event Listeners and Handlers ---
+
+// Form submission handler
+form.addEventListener('submit', (e) => {
+e.preventDefault();
+
+if (!isAuthReady || (!userId && !isLocalMode)) {
+formMessage.textContent = 'Authentication not complete. Please wait.';
+formMessage.classList.remove('text-green-500', 'hidden');
+formMessage.classList.add('text-red-500', 'block');
+return;
+}
+
+const name = document.getElementById('name').value.trim();
+const value = document.getElementById('value').value;
+const note = document.getElementById('note').value.trim();
+
+const parsedValue = parseValue(value);
+
+if (!name || isNaN(parsedValue)) {
+formMessage.textContent = 'Please provide a name and a valid numeric value.';
+formMessage.classList.remove('text-green-500', 'hidden');
+formMessage.classList.add('text-red-500', 'block');
+return;
+}
+
+const entryData = { name, value: parsedValue, note };
+addEntry(entryData);
+});
+
+// Expose delete function globally for onclick in dynamically generated HTML
+window.deleteEntryHandler = deleteEntry;
+
+// Start the application
+window.onload = initializeFirebase;
+
+</script>
+</body>
+</html>
+
